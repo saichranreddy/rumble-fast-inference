@@ -34,6 +34,11 @@ class BatchLM:
         self.ntok = torch.ones(bmax, dtype=torch.long, device=dev)
         self.arb = torch.arange(bmax, device=dev)
         self.graphs, self.outs, self.pool = {}, {}, None
+        # fast decode path: tokens / slots / positions live on the GPU between steps
+        self.dtok = torch.zeros(bmax, dtype=torch.long, device=dev)
+        self.dslot = torch.zeros(bmax, dtype=torch.long, device=dev)
+        self.dpos = torch.zeros(bmax, dtype=torch.long, device=dev)
+        self.dgraphs = {}
 
     def _core(self, B: int, T: int):
         R = B * T
@@ -96,6 +101,40 @@ class BatchLM:
         with torch.cuda.graph(g, pool=self.pool):
             self.outs[(B, T)] = self._core(B, T)
         self.pool = g.pool(); self.graphs[(B, T)] = g
+
+
+    # ---------------- fast decode path ----------------
+    def _decode_core(self, B: int):
+        self.xbuf[:B].copy_(self.E[self.dtok[:B]])          # embedding lookup on the GPU
+        self.slot[:B].copy_(self.dslot[:B]); self.start[:B].copy_(self.dpos[:B]); self.ntok[:B].fill_(1)
+        nxt = self._core(B, 1)
+        self.dtok[:B].copy_(nxt)                            # next input token, stays on the GPU
+        self.dpos[:B].add_(1)                               # advance positions on the GPU
+        return self.dtok
+
+    def capture_decode(self, B):
+        s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
+        save = (self.dtok.clone(), self.dpos.clone())
+        with torch.cuda.stream(s):
+            for _ in range(2): self._decode_core(B)
+        torch.cuda.current_stream().wait_stream(s)
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g, pool=self.pool):
+            self._decode_core(B)
+        self.pool = g.pool(); self.dgraphs[B] = g
+        self.dtok.copy_(save[0]); self.dpos.copy_(save[1])
+
+    def set_decode_rows(self, B, toks, slots, pos, scratch):
+        """Only called when the set of decoding streams changes."""
+        pad = B - len(toks)
+        self.dtok[:B].copy_(torch.tensor(toks + [0] * pad))
+        self.dslot[:B].copy_(torch.tensor(slots + [scratch] * pad))
+        self.dpos[:B].copy_(torch.tensor(pos + [0] * pad))
+
+    def decode_step(self, B):
+        if B not in self.dgraphs: self.capture_decode(B)
+        self.dgraphs[B].replay()
+        return self.dtok
 
 
 def triton_cdiv(a, b):
