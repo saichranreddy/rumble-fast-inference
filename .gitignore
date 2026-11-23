@@ -3,3 +3,5 @@ rumble/
 __pycache__/
 weights.txt
 *.pyc
+.venv-data/
+pipecat1000/

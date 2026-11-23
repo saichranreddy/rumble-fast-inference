@@ -1,0 +1,9 @@
+correctness: 24 clips, 4 batched rounds, first token same as single full prefill: 24/24
+
+   B |    eager    graph | graph ms/stream | capture
+   1 |     6.70     1.54 |           1.536 |   0.0s
+   8 |     4.00     3.41 |           0.427 |   0.0s
+  32 |    11.05    10.98 |           0.343 |   0.0s
+  64 |    22.13    21.80 |           0.341 |   0.1s
+ 128 |    49.43    49.19 |           0.384 |   0.1s
+ 256 |   102.52   102.77 |           0.401 |   0.2s
