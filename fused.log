@@ -1,0 +1,4 @@
+/home/riftuser/r8/.venv/lib/python3.12/site-packages/torch/profiler/profiler.py:224: UserWarning: Warning: Profiler clears events at the end of each cycle.Only events from the current cycle will be reported.To keep events across cycles, set acc_events=True.
+  _warn_once(
+C compiled (fused qkv, kv buckets) decode 1.482 ms/tok   kernels/step  291   same-as-eager 10/10   setup  18.8s
+E triton fused kernels             decode 1.236 ms/tok   kernels/step  130   same-as-eager 10/10   setup   8.8s
