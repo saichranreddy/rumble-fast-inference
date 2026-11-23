@@ -1,0 +1,54 @@
+2026-11-23 19:38:23.599 | INFO     | pipecat:<module>:54 - ᓚᘏᗢ Pipecat 1.17.0 (Python 3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]) ᓚᘏᗢ
+
+STT Benchmark - Run Benchmarks
+
+Services: reson8_rumble_2_flash
+Sample limit: 1000
+Skip existing: False
+VAD stop secs: 0.2
+Concurrency: 256
+2026-11-23 19:38:25.839 | DEBUG    | stt_benchmark.storage.database:initialize:41 - Database initialized at stt_benchmark_data/results.db
+Samples: 1000
+
+  reson8_rumble_2_flash: 1000 pending samples
+
+Run directory: stt_benchmark_data/eval_runs/20261123_193825
+
+child process pid 40571 exit status already read:  will report returncode 255
+child process pid 40583 exit status already read:  will report returncode 255
+child process pid 40790 exit status already read:  will report returncode 255
+child process pid 43224 exit status already read:  will report returncode 255
+Benchmarking reson8_rumble_2_flash... ━━━━━━━━━━━━━━━━━━━━━━━━ 1000/1000 0:08:27
+
+reson8_rumble_2_flash
+  Completed: 291
+  Errors: 709
+  First error: timeout: no matching 'server_message' event arrived within 
+32500ms
+  Mean TTFB: 0.278s
+  P95 TTFB:  0.379s
+
+
+================================================================================
+STT TTFB Benchmark Results
+================================================================================
+
+Service: reson8_rumble_2_flash
+----------------------------------------
+  Samples: 1000 (709 errors)
+  TTFB (seconds):
+    Mean:   0.278
+    Median: 0.262
+    Std:    0.052
+    Min:    0.214
+    Max:    0.636
+    P90:    0.339
+    P95:    0.379
+    P99:    0.424
+  By Audio Duration:
+    0-2s: 0.271s
+    2-5s: 0.268s
+    5-10s: 0.288s
+    10s+: 0.281s
+
+================================================================================

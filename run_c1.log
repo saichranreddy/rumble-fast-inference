@@ -1,0 +1,16 @@
+2026-11-23 19:34:53.555 | INFO     | pipecat:<module>:54 - ᓚᘏᗢ Pipecat 1.17.0 (Python 3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]) ᓚᘏᗢ
+
+STT Benchmark - Run Benchmarks
+
+Services: reson8_rumble_2_flash
+Sample limit: 100
+Skip existing: False
+VAD stop secs: 0.2
+Concurrency: 1
+2026-11-23 19:34:54.990 | DEBUG    | stt_benchmark.storage.database:initialize:41 - Database initialized at stt_benchmark_data/results.db
+Samples: 100
+
+  reson8_rumble_2_flash: 100 pending samples
+
+Run directory: stt_benchmark_data/eval_runs/20261123_193455
+

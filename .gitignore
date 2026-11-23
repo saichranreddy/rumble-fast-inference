@@ -5,3 +5,5 @@ weights.txt
 *.pyc
 .venv-data/
 pipecat1000/
+stt-benchmark/
+pipecat_all/
