@@ -5,7 +5,7 @@ from batch_lm import BatchLM
 w = load_weights(); lm = BatchLM(w)
 B, T = int(sys.argv[1]), int(sys.argv[2])
 xw = torch.randn(T, 1024, device="cuda", dtype=torch.bfloat16) * 0.02
-args = ([xw] * B, list(range(B)), [150] * B)
+args = ([xw] * B, list(range(B)), [int(sys.argv[3]) if len(sys.argv) > 3 else 150] * B)
 for _ in range(3): lm.run(*args)
 torch.cuda.synchronize()
 N = 5

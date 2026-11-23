@@ -177,3 +177,30 @@ def slot_attn_gqa_kernel(q_ptr, kc_ptr, vc_ptr, start_ptr, slot_ptr, o_ptr, scal
         l_i = l_i * alpha + tl.sum(p, 1)
         m_i = m_new
     tl.store(o_ptr + qoff, (acc / l_i[:, None]).to(tl.bfloat16), mask=qmask[:, None])
+
+
+# ---------------- dedicated batched DECODE attention (T=1): program = (stream b, kv head) -> both q heads ----------------
+@triton.jit
+def slot_decode_attn_kernel(q_ptr, kc_ptr, vc_ptr, start_ptr, slot_ptr, o_ptr, scale,
+                            M: tl.constexpr, NQ: tl.constexpr, NKV: tl.constexpr, HD: tl.constexpr,
+                            GROUP: tl.constexpr, BLOCK_N: tl.constexpr):
+    b = tl.program_id(0); kvh = tl.program_id(1)
+    n = tl.load(start_ptr + b) + 1                                  # keys 0..pos (pos = start, the new token)
+    slot = tl.load(slot_ptr + b).to(tl.int64)
+    g = tl.arange(0, GROUP); d = tl.arange(0, HD)
+    qoff = (b.to(tl.int64) * NQ + kvh * GROUP + g[:, None]) * HD + d[None, :]
+    q = tl.load(q_ptr + qoff).to(tl.float32) * scale                # [2,128]
+    kbase = slot * M * NKV * HD + kvh * HD
+    m_i = tl.full([GROUP], -1e30, tl.float32); l_i = tl.zeros([GROUP], tl.float32)
+    acc = tl.zeros([GROUP, HD], tl.float32)
+    for n0 in range(0, n, BLOCK_N):
+        kn = n0 + tl.arange(0, BLOCK_N); km = kn < n
+        k = tl.load(kc_ptr + kbase + kn[:, None] * (NKV * HD) + d[None, :], mask=km[:, None], other=0.0).to(tl.float32)
+        s = tl.sum(q[:, None, :] * k[None, :, :], 2)                # [2, BLOCK_N]
+        s = tl.where(km[None, :], s, -1e30)
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        p = tl.exp(s - m_new[:, None]); alpha = tl.exp(m_i - m_new)
+        v = tl.load(vc_ptr + kbase + kn[:, None] * (NKV * HD) + d[None, :], mask=km[:, None], other=0.0).to(tl.float32)
+        acc = acc * alpha[:, None] + tl.sum(p[:, :, None] * v[None, :, :], 1)
+        l_i = l_i * alpha + tl.sum(p, 1); m_i = m_new
+    tl.store(o_ptr + qoff, (acc / l_i[:, None]).to(tl.bfloat16))

@@ -7,6 +7,9 @@ Inputs (static buffers the caller fills before replay):
 Outputs: emb [B, 104, 1024] bf16 (only first post-conv tokens are valid for a partial window), new_max [B]
 """
 import time, torch
+import torch._dynamo
+torch._dynamo.config.recompile_limit = 256
+torch._dynamo.config.cache_size_limit = 256
 import torch.nn.functional as F
 from encoder import sinusoids, post_conv_len, N_HEADS, D
 from kernels_enc import conv1_gelu
@@ -21,7 +24,7 @@ def window_tokens(nframes):
 
 
 class StreamEncoder:
-    def __init__(self, w, filters, B, mode="graph", channels_last=True, conv1="cudnn"):
+    def __init__(self, w, filters, B, mode="graph", channels_last=True, conv1="cudnn", pool=None):
         dev = "cuda"
         self.B, self.w, self.cl = B, w, channels_last
         self.conv1 = conv1
@@ -57,9 +60,10 @@ class StreamEncoder:
                 for _ in range(2): fn()
             torch.cuda.current_stream().wait_stream(s)
             self.g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.g):
+            with torch.cuda.graph(self.g, pool=pool):
                 self.out = fn()
             torch.cuda.synchronize()
+            self.pool = self.g.pool()
         self.setup_s = time.perf_counter() - t0
 
     @torch.no_grad()
