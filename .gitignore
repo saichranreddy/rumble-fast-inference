@@ -1,0 +1,5 @@
+.venv/
+rumble/
+__pycache__/
+weights.txt
+*.pyc

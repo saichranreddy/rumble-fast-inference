@@ -1,0 +1,13 @@
+encoder graphs setup 54.7s
+decoder graphs setup 13.2s {'warmup': 1816, 'capture': 9, 'prefill_graphs': 11315}
+clip                     dur   mel   enc prefill (len) decode  tok ms/tok  total  enc-diff  same-as-eager
+eng_00_liva_1.flac      13.0   0.7   2.3     2.3   189   59.0   36   1.64   64.2  0.0139   True
+eng_01_liva_1.flac      10.1   0.7   2.2     2.3   153   54.0   33   1.64   59.2  0.0116   True
+eng_02_midcentury_1.fl   4.9   0.4   1.6     2.0    85   19.5   12   1.63   23.6  0.0244   True
+eng_03_midcentury_1.fl   3.4   0.3   1.5     2.0    65   19.6   12   1.63   23.4  0.0242   True
+eng_04_liva_1.flac      14.7   0.5   2.2     2.2   212   58.5   36   1.63   63.4  0.0155   True
+eng_05_midcentury_1.fl   5.2   0.4   1.6     2.0    89   18.0   11   1.63   22.0  0.0267   True
+eng_06_chirp3_1.flac     3.0   0.3   1.5     1.9    61   19.5   12   1.63   23.2  0.0142   True
+eng_07_midcentury_1.fl   4.2   0.4   1.6     2.0    76   13.1    8   1.63   17.1  0.0277   True
+eng_08_chirp3_1.flac     7.2   0.4   1.6     2.0   115   47.2   29   1.63   51.3  0.0139   True
+eng_09_liva_1.flac      12.9   0.5   2.2     2.1   188   57.0   35   1.63   61.8  0.0148   True
