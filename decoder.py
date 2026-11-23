@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.nn.functional as F
 from tokenizers import Tokenizer
@@ -7,7 +8,7 @@ EPS, THETA = 1e-6, 1_000_000.0
 AUDIO_PAD, EOS = 99595, {99562, 99564}
 P = "model.language_model."
 
-tok = Tokenizer.from_file("/home/riftuser/r8/rumble/tokenizer.json")
+tok = Tokenizer.from_file(os.path.join(os.environ.get("RUMBLE_DIR", "rumble"), "tokenizer.json"))
 
 
 def build_prompt(n_audio: int, language="English", digits=True, filler=False, verbatim=True):
@@ -114,7 +115,7 @@ if __name__ == "__main__":
     from encoder import load_weights, encode
     w = load_weights()
     fb = mel_filters().cuda()
-    for p in sorted(glob.glob("/home/riftuser/r8/clips/*.flac")):
+    for p in sorted(glob.glob("clips/*.flac")):
         a, _ = sf.read(p, dtype="float32")
         torch.cuda.synchronize(); t0 = time.perf_counter()
         emb = encode(log_mel(torch.from_numpy(a).cuda(), fb), w)

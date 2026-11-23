@@ -3,8 +3,7 @@ T=104/128 -> batched prefill of a window;  T=1 -> batched decode."""
 import time, torch
 import torch.nn.functional as F
 from decoder import H, NQ, NKV, HD, LAYERS, EPS, THETA, P
-from kernels_batch import (rows_add_rmsnorm_kernel, rows_qk_rope_cache_kernel, slot_attn_kernel, rows_silu_mul_kernel,
-                           rows_qk_rope_cache_v2_kernel, slot_attn_gqa_kernel)
+from kernels_batch import rows_add_rmsnorm_kernel, rows_qk_rope_cache_kernel, slot_attn_kernel, rows_silu_mul_kernel
 
 QD, KD, FF = NQ * HD, NKV * HD, 3072
 
@@ -52,9 +51,9 @@ class BatchLM:
         rows_add_rmsnorm_kernel[(R,)](x, x, self.L[0]["ln1"], h, EPS, N=H, HAS_RES=False)
         for i, d in enumerate(self.L):
             qkv = F.linear(h, d["qkv"])
-            rows_qk_rope_cache_v2_kernel[(R,)](qkv, d["qn"], d["kn"], self.cos, self.sin, start, slot, ntok,
+            rows_qk_rope_cache_kernel[(R,)](qkv, d["qn"], d["kn"], self.cos, self.sin, start, slot, ntok,
                                                self.k[i], self.v[i], q, EPS, T, M=self.M, NQ=NQ, NKV=NKV, HD=HD, num_warps=4)
-            slot_attn_gqa_kernel[(B, NKV, triton_cdiv(T, BM))](q, self.k[i], self.v[i], start, slot, o, HD ** -0.5, T,
+            slot_attn_kernel[(B, NKV, triton_cdiv(T, BM))](q, self.k[i], self.v[i], start, slot, o, HD ** -0.5, T,
                                                               M=self.M, NQ=NQ, NKV=NKV, HD=HD, GROUP=NQ // NKV,
                                                               BLOCK_M=BM, BLOCK_N=32, num_warps=8, num_stages=2)
             a = F.linear(o.view(R, QD), d["o"])

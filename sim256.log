@@ -1,8 +1,0 @@
-prompt prefix 12 tok, suffix 9 tok; 1000 clips; conc 256
-encoder graphs [1, 2, 4, 8, 16, 32, 64, 128, 256] ready in 14s
-decoder graphs ready in 2s
-
-=== CONC 256: 1603 utterances finalized in 60 s measured window ===
-TTFS ms: p50 78  p90 102  p95 109  p99 121  max 161  mean 69
-GPU loop time share: encoder 6.8%  prefill 10.3%  decode 45.2%   loop iterations 44850
-decode batch size: mean 2.1  p50 2  max 8

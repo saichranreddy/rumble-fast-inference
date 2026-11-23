@@ -1,4 +1,4 @@
-import math
+import math, os
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file
@@ -9,7 +9,7 @@ N_HEADS = 14
 D = 896
 
 
-def load_weights(path="/home/riftuser/r8/rumble/model.safetensors", device="cuda"):
+def load_weights(path=os.path.join(os.environ.get("RUMBLE_DIR", "rumble"), "model.safetensors"), device="cuda"):
     w = load_file(path, device=device)          # dict: name -> bf16 tensor on GPU
     return w
 
@@ -86,7 +86,7 @@ if __name__ == "__main__":
     import soundfile as sf
     from mel import mel_filters, log_mel
     w = load_weights()
-    a, _ = sf.read("/home/riftuser/r8/clips/eng_00_liva_1.flac", dtype="float32")
+    a, _ = sf.read("clips/eng_00_liva_1.flac", dtype="float32")
     mel = log_mel(torch.from_numpy(a).cuda(), mel_filters().cuda())
     emb = encode(mel, w)
     print("mel", tuple(mel.shape), "-> audio tokens", tuple(emb.shape), emb.dtype)

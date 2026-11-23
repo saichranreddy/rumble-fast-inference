@@ -32,6 +32,7 @@ lm = BatchLM(w, slots=SLOTS + 1); SCRATCH = SLOTS
 for B in BUCKETS:
     for T in (1, 16, 104, 128):
         lm.run([torch.zeros(T, 1024, device="cuda", dtype=torch.bfloat16)] * B, [SCRATCH] * B, [0] * B)
+for B in BUCKETS: lm.capture_decode(B)
 torch.cuda.synchronize()
 print(f"engine ready in {time.time()-t0:.0f}s, slots {SLOTS}", flush=True)
 
@@ -76,6 +77,7 @@ class Engine:
         self.lock = threading.Lock()
         self.free = list(range(SLOTS)); self.turns = []
         self.loop = None; self.stats = []
+        self.dec_ids, self.dec_B = [], 1
     def new_turn(self, sess):
         with self.lock:
             if not self.free: return None
@@ -135,22 +137,23 @@ class Engine:
                         if kind == "prefix": t.phase = "audio"
                         elif kind == "final": t.phase, t.cur = "decode", out[j]
                     worked = True
-            # ---- decode: a few batched steps in a row ----
+            # ---- decode (fast path): up to DECODE_STEPS_PER_ITER graph replays, tokens stay on the GPU ----
             for _ in range(DECODE_STEPS_PER_ITER):
-                dec = [t for t in turns if t.phase == "decode"]
-                if not dec: break
                 live = []
-                for t in dec:
+                for t in turns:
+                    if t.phase != "decode": continue
                     if t.cur in EOS or len(t.text) >= 200 or t.pos >= lm.M - 1:
                         t.phase = "done"; self._finish(t, tok.decode(t.text).strip())
                     else: live.append(t)
-                for c0 in range(0, len(live), 256):
-                    grp = live[c0:c0 + 256]; B = next(b for b in BUCKETS if b >= len(grp)); pad = B - len(grp)
-                    for t in grp: t.text.append(t.cur)
-                    out = lm.run([E[t.cur][None] for t in grp] + [E[0][None]] * pad, [t.slot for t in grp] + [SCRATCH] * pad,
-                                 [t.pos for t in grp] + [0] * pad).tolist()
-                    for j, t in enumerate(grp): t.pos += 1; t.cur = out[j]
-                    worked = True
+                if not live: break
+                if [id(t) for t in live] != self.dec_ids:          # decoding set changed -> rewrite GPU rows once
+                    self.dec_ids = [id(t) for t in live]
+                    self.dec_B = next(b for b in BUCKETS if b >= len(live))
+                    lm.set_decode_rows(self.dec_B, [t.cur for t in live], [t.slot for t in live], [t.pos for t in live], SCRATCH)
+                for t in live: t.text.append(t.cur)
+                out = lm.decode_step(self.dec_B)[:len(live)].tolist()
+                for j, t in enumerate(live): t.pos += 1; t.cur = out[j]
+                worked = True
             if not worked: time.sleep(0.0005)
 
 

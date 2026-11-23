@@ -1,5 +1,7 @@
-"""End-to-end streaming simulation: CONC concurrent real-time streams of Pipecat clips, one GPU server loop.
-TTFS = time final transcript is ready - time the clip's audio ended."""
+"""Streaming benchmark: CONC concurrent real-time streams, kept full (each stream starts its next clip as soon as its
+transcript is ready), until every clip in CLIP_DIR has been transcribed once. Everything runs in one process
+(no network / VAD). TTFS = time the final transcript is ready - time the clip's audio ended.
+Also prints the TTFS breakdown (wait / encode / prefill / decode).   usage: python stream_bench.py 256 <clip_dir>"""
 import sys, time, glob, math, random, json, torch, soundfile as sf
 import torch.nn.functional as F
 from mel import mel_filters
@@ -165,7 +167,7 @@ report(f"steady state (all {CONC} streams busy)", [r for r in results if r["acti
 print(f"GPU loop time share: encoder {busy['enc']/wall*100:.1f}%  prefill {busy['pre']/wall*100:.1f}%  decode {busy['dec']/wall*100:.1f}%   loop iterations {it}")
 if dec_batch_sizes:
     d = sorted(dec_batch_sizes); print(f"decode batch size: mean {sum(d)/len(d):.1f}  p50 {d[len(d)//2]}  max {d[-1]}")
-json.dump(results, open(f"/home/riftuser/r8/stream_all_{CONC}.json", "w"))
+json.dump(results, open(f"stream_results_{CONC}.json", "w"))
 
 import statistics as st
 R = [r for r in results if r["active"] == CONC and r["t"] > 15]

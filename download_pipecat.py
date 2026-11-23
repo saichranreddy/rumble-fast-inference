@@ -1,11 +1,14 @@
-"""Replicates pipecat-ai/stt-benchmark DatasetDownloader: eng + non-synthetic, streaming shuffle(seed=42), first 1000."""
+"""Download Pipecat STT-benchmark clips exactly like pipecat-ai/stt-benchmark's DatasetDownloader:
+pipecat-ai/smart-turn-data-v3.1-train, language == eng and synthetic is False, streaming shuffle(seed=42), first N,
+16 kHz int16. N=1000 is the published leaderboard set; N=6158 is every English real-speech clip.
+Needs datasets<3.0 (separate venv).   usage: python download_pipecat.py N OUT_DIR"""
 import hashlib, json, os, sys, time, uuid
 import numpy as np, soundfile as sf
 from scipy import signal
 from datasets import load_dataset
 
 N, SEED = int(sys.argv[1]) if len(sys.argv) > 1 else 1000, 42
-OUT = os.path.expanduser("~/r8/pipecat1000")
+OUT = os.path.expanduser(sys.argv[2] if len(sys.argv) > 2 else "~/r8/pipecat1000")
 os.makedirs(f"{OUT}/audio", exist_ok=True)
 
 def sample_id(i, aid):

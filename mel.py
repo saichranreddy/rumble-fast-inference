@@ -42,7 +42,7 @@ def log_mel(audio: torch.Tensor, filters: torch.Tensor) -> torch.Tensor:
     return (log + 4.0) / 4.0                                             # scale to ~[-1, 1]
 
 if __name__ == "__main__":
-    audio, sr = sf.read("/home/riftuser/r8/clips/eng_02_midcentury_1.flac", dtype="float32")
+    audio, sr = sf.read("clips/eng_02_midcentury_1.flac", dtype="float32")
     assert sr == SR
     x = torch.from_numpy(audio).cuda()
     filters = mel_filters().cuda()
