@@ -9,7 +9,7 @@ QD, KD, FF = NQ * HD, NKV * HD, 3072
 
 
 class BatchLM:
-    def __init__(self, w, slots=256, maxlen=512, bmax=256, tmax=128):
+    def __init__(self, w, slots=256, maxlen=512, bmax=256, tmax=192):
         dev = "cuda"
         self.S, self.M = slots, maxlen
         self.E, self.norm_w = w[P + "embed_tokens.weight"], w[P + "norm.weight"]
@@ -33,13 +33,14 @@ class BatchLM:
         self.ntok = torch.ones(bmax, dtype=torch.long, device=dev)
         self.arb = torch.arange(bmax, device=dev)
         self.graphs, self.outs, self.pool = {}, {}, None
+        self.vgraphs, self.vouts = {}, {}
         # fast decode path: tokens / slots / positions live on the GPU between steps
         self.dtok = torch.zeros(bmax, dtype=torch.long, device=dev)
         self.dslot = torch.zeros(bmax, dtype=torch.long, device=dev)
         self.dpos = torch.zeros(bmax, dtype=torch.long, device=dev)
         self.dgraphs = {}
 
-    def _core(self, B: int, T: int):
+    def _core(self, B: int, T: int, allpos: bool = False):
         R = B * T
         x = self.xbuf[:R].clone()                                        # residual stream [R,1024]
         h = torch.empty_like(x)
@@ -63,6 +64,8 @@ class BatchLM:
             m = F.linear(act, d["down"])
             nw = self.L[i + 1]["ln1"] if i + 1 < LAYERS else self.norm_w
             rows_add_rmsnorm_kernel[(R,)](x, m, nw, h, EPS, N=H, HAS_RES=True)
+        if allpos:                                                       # verify: argmax at every position [B, T]
+            return torch.cat([F.linear(h[i:i + 2048], self.E).argmax(-1) for i in range(0, R, 2048)]).view(B, T)
         last = h.index_select(0, self.arb[:B] * T + ntok - 1)            # final-normed hidden of each stream's last real token
         return F.linear(last, self.E).argmax(-1)
 
@@ -91,15 +94,29 @@ class BatchLM:
         self.graphs[(B, T)].replay()
         return self.outs[(B, T)]
 
-    def capture(self, B, T):
+    VT = (16, 32, 64, 128, 192)
+
+    @torch.no_grad()
+    def verify(self, x_list, slots, starts):
+        """Like run(), but returns the argmax at every position: [B, T] (T = bucket)."""
+        T = next(t for t in self.VT if t >= max(xe.shape[0] for xe in x_list))
+        B = self._load(x_list, slots, starts, T)
+        if (B, T) not in self.vgraphs:
+            self.capture(B, T, allpos=True)
+        self.vgraphs[(B, T)].replay()
+        return self.vouts[(B, T)]
+
+    def capture(self, B, T, allpos=False):
         s = torch.cuda.Stream(); s.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(s):
-            for _ in range(2): self._core(B, T)
+            for _ in range(2): self._core(B, T, allpos)
         torch.cuda.current_stream().wait_stream(s)
         g = torch.cuda.CUDAGraph()
         with torch.cuda.graph(g, pool=self.pool):
-            self.outs[(B, T)] = self._core(B, T)
-        self.pool = g.pool(); self.graphs[(B, T)] = g
+            out = self._core(B, T, allpos)
+        self.pool = g.pool()
+        if allpos: self.vouts[(B, T)], self.vgraphs[(B, T)] = out, g
+        else: self.outs[(B, T)], self.graphs[(B, T)] = out, g
 
 
     # ---------------- fast decode path ----------------

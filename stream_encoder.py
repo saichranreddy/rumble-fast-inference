@@ -4,7 +4,8 @@ Inputs (static buffers the caller fills before replay):
   audio   [B, 128400] float32 : 8 s window + 200 samples context on each side (real audio, or reflect pad at clip edges)
   rmax    [B]         float32 : running max of log-mel for this stream so far (for the max-8 clamp); -inf at start
   nframes [B]         long    : real mel frames in this window (800 for a full window, less for the last one)
-Outputs: emb [B, 104, 1024] bf16 (only first post-conv tokens are valid for a partial window), new_max [B]
+Outputs: emb [B, 104, 1024] bf16 (only first post-conv tokens are valid for a partial window), new_max [B],
+         ctc [B, 104] long: argmax class of the auxiliary CTC head per encoder frame (only if ctc weights are given)
 """
 import time, torch
 import torch._dynamo
@@ -24,8 +25,9 @@ def window_tokens(nframes):
 
 
 class StreamEncoder:
-    def __init__(self, w, filters, B, mode="graph", channels_last=True, conv1="cudnn", pool=None):
+    def __init__(self, w, filters, B, mode="graph", channels_last=True, conv1="cudnn", pool=None, ctc=None):
         dev = "cuda"
+        self.ctc = ctc                                    # (weight [99631, 896], bias) of the CTC head, or None
         self.B, self.w, self.cl = B, w, channels_last
         self.conv1 = conv1
         self.fb = filters
@@ -124,8 +126,14 @@ class StreamEncoder:
             h = F.layer_norm(x, (D,), w[q + "final_layer_norm.weight"], w[q + "final_layer_norm.bias"])
             x = x + F.linear(F.gelu(F.linear(h, w[q + "fc1.weight"], w[q + "fc1.bias"])), w[q + "fc2.weight"], w[q + "fc2.bias"])
         x = F.layer_norm(x, (D,), w[p + "ln_post.weight"], w[p + "ln_post.bias"])
+        ctc = None
+        if self.ctc is not None:                          # CTC head on ln_post, in row chunks (full logits at B=256 are 5 GB)
+            cw, cb = self.ctc
+            ctc = torch.cat([F.linear(x[i:i + 4096], cw, cb).argmax(-1) for i in range(0, B * TOK, 4096)]).view(B, TOK)
         m = "model.multi_modal_projector."
         x = F.linear(F.gelu(F.linear(x, w[m + "linear_1.weight"], w[m + "linear_1.bias"])), w[m + "linear_2.weight"], w[m + "linear_2.bias"])
+        if ctc is not None:
+            return x.view(B, TOK, -1), mx, ctc
         return x.view(B, TOK, -1), mx
 
     def run(self):

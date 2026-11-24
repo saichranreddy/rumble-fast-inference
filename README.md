@@ -2,9 +2,29 @@
 
 A streaming inference engine for **Reson8 Rumble-2-Flash**, written from scratch in PyTorch and Triton. Rumble-2-Flash is a fine-tune of Qwen3-ASR-0.6B with a 14-layer decoder and a 99,630-token vocabulary. There is no vLLM and no transformers model code.
 
-The engine serves **256 concurrent real-time streams on one L40S**. The final transcript is ready **~65 ms (p50) / ~99 ms (p99)** after the audio ends.
+The engine serves **256–750 concurrent real-time streams on one L40S**. With CTC-draft speculative decoding, the final transcript is ready **23 ms (p50) / 69 ms (p99)** after the audio ends at 256 streams, and **35 / 108 ms** at 750 streams.
 
 ## Results (one L40S 48 GB, BF16)
+
+**CTC-draft speculative decoding (`CTC=1`), all 6,158 Pipecat clips (16.46 h), steady state (all streams busy):**
+
+| Streams | Wall time | TTFS p50 | p90 | p95 | p99 |
+|---|---|---|---|---|---|
+| 256 | 247 s | **23 ms** | 46 | 53 | **69** |
+| 500 | 134 s | **29 ms** | 57 | 67 | **88** |
+| 750 (`MAXLEN=320`) | 94 s | **35 ms** | 67 | 79 | **108** |
+
+Without the CTC draft, 256 streams gave p50 66 / p99 99 ms. Accuracy is unchanged: 98.3% of clips have identical words to offline, with a 0.13% word difference rate. The decoder verifies every draft token, so the output is exactly its own greedy output.
+
+**How the CTC draft works:**
+- Rumble-2-Flash ships an auxiliary CTC head (`ctc/ctc_head.safetensors`: one linear layer, 896 → 99,631, on the encoder's `ln_post`). The window encoder graph also computes its argmax per frame.
+- At end of speech, the draft is made: collapse repeats, drop blanks, decode to text, capitalize, add final punctuation, re-tokenize with the decoder's tokenizer, and append `<|im_end|>`.
+- The final prefill is [last window, suffix, draft]. The argmax at every position verifies the whole draft in one pass, and the matching prefix plus one bonus token is accepted.
+- Every later decode round feeds [token, next 15 draft tokens]. It re-finds the token in the draft, or keeps the pointer when the decoder inserted a token the CTC missed.
+- Decode drops from ~33 passes (~58 ms) to ~5 passes (~12 ms) at p50.
+
+**Without CTC (decoder only):**
+
 
 **Streaming, 256 concurrent real-time streams.** Pipecat STT-benchmark clips (English, real speech). Each stream starts its next clip as soon as its transcript is ready, so 256 are always busy.
 
@@ -19,7 +39,7 @@ Streamed transcripts match offline whole-clip transcripts on **98.3%** of clips 
 
 **Through Pipecat's own `stt-benchmark` harness** (`OpenAIRealtimeSTTService` pointed at `realtime_server.py`), 20 samples at concurrency 1: TTFS median **237 ms**, P95 278 ms, including the 200 ms VAD wait. Concurrency 256 can't be measured on this 11-core box: the harness starts one Python bot per sample, and the client CPU saturates. It needs a separate many-core client machine.
 
-**Where the streaming TTFS goes (256 streams, p50):** wait 3 ms, encode the final window 2 ms, prefill 2 ms, **decode ~58 ms** (~33 tokens × ~1.9 ms). Decode is the next thing to attack; speculative decoding with the CTC head is the planned fix.
+**Where the streaming TTFS goes (256 streams, p50):** wait 3 ms, encode the final window 2 ms, prefill 2 ms, **decode ~58 ms** (~33 tokens × ~1.9 ms). The CTC draft above cuts this decode to ~12 ms.
 
 ## How it works
 
@@ -85,6 +105,8 @@ uv venv .venv-data && VIRTUAL_ENV=.venv-data uv pip install "datasets<3.0" scipy
 
 # 3. streaming benchmark: 256 concurrent real-time streams
 python stream_bench.py 256 pipecat1000
+CTC=1 python stream_bench.py 256 pipecat1000              # CTC-draft speculative decoding
+MAXLEN=320 CTC=1 python stream_bench.py 750 pipecat_all   # 750 streams (shorter KV slots to fit memory)
 python eval_vs_offline.py stream_results_256.json pipecat1000   # accuracy vs offline
 
 # 4. WebSocket server (OpenAI Realtime transcription protocol)
