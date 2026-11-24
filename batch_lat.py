@@ -13,7 +13,7 @@ from stream_encoder import StreamEncoder, window_tokens, WIN_SAMPLES, CTX, FRAME
 from batch_lm import BatchLM
 
 CLIPDIR, CONCS = sys.argv[1], [int(c) for c in sys.argv[2:]]
-USE_CTC = os.environ.get("CTC", "1") == "1"
+USE_CTC = os.environ.get("CTC", "0") == "1"                 # CTC draft off by default
 SPEC_T = int(os.environ.get("SPEC_T", 32)); MAX_NEW = int(os.environ.get("MAX_NEW", 600))
 BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 ONE_PREFILL = os.environ.get("ONE_PREFILL", "1") == "1"   # whole file in one prefill call (vs one window per loop pass)
@@ -50,7 +50,7 @@ def global_max(a):                                    # whole-file log-mel max (
 
 t0 = time.time(); encs, pool = {}, None
 for B in BUCKETS:
-    encs[B] = StreamEncoder(w, fb, B, mode="graph", channels_last=True, conv1="triton", pool=pool, ctc=CTC_W); pool = encs[B].pool
+    encs[B] = StreamEncoder(w, fb, B, mode="graph", channels_last=True, conv1="triton", pool=pool, ctc=CTC_W if USE_CTC else None); pool = encs[B].pool
 print(f"encoder graphs ready in {time.time()-t0:.0f}s", flush=True)
 t_needed_min = 12 + 9 + 1
 NMAX = max(CONCS); maxlen = 12 + math.ceil(max_s * 13) + 9 + MAX_NEW + SPEC_T + 16
@@ -64,7 +64,7 @@ for B in BUCKETS:
     if ONE_PREFILL and B <= PB:
         for T in [t for t in TBUCKETS if t > 128 and t >= 0]:
             if t_needed_min <= T <= lm.T_for(PROMPT_MAX): lm.run([z(T)] * B, [SCRATCH] * B, [0] * B)
-    lm.verify([z(SPEC_T)] * B, [SCRATCH] * B, [0] * B)
+    if USE_CTC: lm.verify([z(SPEC_T)] * B, [SCRATCH] * B, [0] * B)
 torch.cuda.synchronize(); print(f"decoder graphs ready (KV maxlen {maxlen}, {NMAX} slots)", flush=True)
 
 
@@ -96,7 +96,7 @@ def run(N):
                 e.rmax[j] = r.gmax; e.nframes[j] = nf; e.ntok[j] = nts[-1]
             for j in range(len(todo), B): e.nframes[j] = FRAMES; e.ntok[j] = 104
             ta = time.perf_counter()
-            emb, _, ctc = e.run(); ctcl = ctc[:len(todo)].tolist()
+            o = e.run(); emb = o[0]; ctcl = o[2][:len(todo)].tolist() if USE_CTC else [[]] * len(todo)
             tb = time.perf_counter(); busy["enc"] += tb - ta
             for j, (r, wi) in enumerate(todo):
                 r.ready[wi] = emb[j, :nts[j]].clone(); r.frames[wi] = ctcl[j][:nts[j]]
