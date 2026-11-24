@@ -19,11 +19,13 @@ BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 ONE_PREFILL = os.environ.get("ONE_PREFILL", "1") == "1"   # whole file in one prefill call (vs one window per loop pass)
 PB = int(os.environ.get("PB", 32))                          # max files per whole-file prefill call
 TBUCKETS = (1, 16, 104, 128, 256, 512, 832, 1024)
+ENC_PAR = os.environ.get("ENC_PAR", "1") == "1"   # encoder on its own CUDA stream, overlapped with prefill/decode
+ENC_DEPTH = int(os.environ.get("ENC_DEPTH", 2))      # encoder batches in flight
 w = load_weights(); fb = mel_filters().cuda(); E = w[P + "embed_tokens.weight"]
 paths = sorted(glob.glob(CLIPDIR + "/audio/*.wav"))
 files = [torch.from_numpy(sf.read(f, dtype="float32")[0]).pin_memory() for f in paths]   # CPU; copied to GPU on admission
 total_s = sum(a.shape[0] for a in files) / 16000; max_s = max(a.shape[0] for a in files) / 16000
-print(f"{len(files)} files, {total_s/3600:.2f} h audio (mean {total_s/len(files):.0f} s, max {max_s:.0f} s), CTC {USE_CTC}", flush=True)
+print(f"{len(files)} files, {total_s/3600:.2f} h audio (mean {total_s/len(files):.0f} s, max {max_s:.0f} s), CTC {USE_CTC}, ENC_PAR {ENC_PAR}", flush=True)
 
 from safetensors.torch import load_file
 _d = os.environ.get("RUMBLE_DIR", "rumble")
@@ -44,9 +46,9 @@ def ctc_draft(frames):
 ids = build_prompt(10); a0 = int((ids == AUDIO_PAD).nonzero()[0])
 PREFIX, SUFFIX = E[ids[:a0].cuda()].clone(), E[ids[a0 + 10:].cuda()].clone()
 win = torch.hann_window(400, device="cuda")
-def global_max(a):                                    # whole-file log-mel max (offline normalisation)
+def global_max(a):                                    # whole-file log-mel max (offline normalisation), stays on the GPU
     st = torch.stft(a, 400, 160, window=win, return_complex=True)
-    return float(torch.clamp(fb @ (st.abs() ** 2), min=1e-10).log10().max())
+    return torch.clamp(fb @ (st.abs() ** 2), min=1e-10).log10().max()
 
 t0 = time.time(); encs, pool = {}, None
 for B in BUCKETS:
@@ -68,11 +70,17 @@ for B in BUCKETS:
 torch.cuda.synchronize(); print(f"decoder graphs ready (KV maxlen {maxlen}, {NMAX} slots)", flush=True)
 
 
+ENC_S = torch.cuda.Stream() if ENC_PAR else torch.cuda.current_stream()
+LM_S = torch.cuda.current_stream()
+
 class Req:
     def __init__(self, fi, slot, t):
-        a = files[fi].cuda(non_blocking=True); self.fi, self.slot, self.t0 = fi, slot, t
-        self.pad = F.pad(a[None, None], (CTX, CTX), mode="reflect")[0, 0]
-        self.TF = a.shape[0] // 160; self.W = max(1, math.ceil(self.TF / FRAMES)); self.gmax = global_max(a)
+        self.fi, self.slot, self.t0 = fi, slot, t
+        with torch.cuda.stream(ENC_S):                 # audio upload + padding + loudness max on the encoder lane
+            a = files[fi].cuda(non_blocking=True)
+            self.pad = F.pad(a[None, None], (CTX, CTX), mode="reflect")[0, 0]
+            self.gmax = global_max(a)
+        self.TF = a.shape[0] // 160; self.W = max(1, math.ceil(self.TF / FRAMES))
         self.next_enc, self.ready, self.next_pre, self.frames = 0, {}, 0, {}
         self.pos, self.phase, self.text, self.cur, self.draft, self.dp = 0, "audio", [], None, None, 0
         self.t_enc0 = self.t_enc1 = self.t_pre1 = None; self.passes = 0; self.nenc = 0
@@ -81,10 +89,47 @@ def run(N):
     nxt, reqs, lat, slots = 0, [], [], list(range(N)); busy = {"enc": 0.0, "pre": 0.0, "dec": 0.0}
     t_begin = time.perf_counter()
     while nxt < len(files) and slots: reqs.append(Req(nxt, slots.pop(), time.perf_counter())); nxt += 1
+    inflight = []                                      # encoder batches launched on ENC_S: (done_event, files, t_launch, ev0)
+    enc_gpu = 0.0
     while reqs:
+        if ENC_PAR:
+            # ---- encoder lane: collect finished batches (non-blocking) ----
+            while inflight and inflight[0][0].query():
+                ev, grp_e, tl, ev0, ctc_buf = inflight.pop(0); tnow = time.perf_counter(); enc_gpu += ev0.elapsed_time(ev) / 1e3
+                ctcl = ctc_buf.tolist() if ctc_buf is not None else None
+                for j, (r, wi, nt) in enumerate(grp_e):
+                    if ctcl is not None: r.frames[wi] = ctcl[j][:nt]
+                    r.nenc += 1
+                    if r.nenc == r.W: r.t_enc1 = tnow; r.enc_ev = ev
+            # ---- encoder lane: launch the next batch of WHOLE files (oldest first, never split a file) ----
+            while len(inflight) < ENC_DEPTH:
+                todo = []
+                for r in reqs:
+                    if r.next_enc > 0: continue
+                    if todo and len(todo) + r.W > 256: break
+                    for wi in range(r.W): todo.append((r, wi))
+                    r.next_enc = r.W
+                if not todo: break
+                B = next(b for b in BUCKETS if b >= len(todo)); e = encs[B]; tl = time.perf_counter()
+                with torch.cuda.stream(ENC_S):
+                    ev0 = torch.cuda.Event(enable_timing=True); ev0.record()
+                    grp_e = []
+                    for j, (r, wi) in enumerate(todo):
+                        seg = r.pad[wi * WIN_SAMPLES: wi * WIN_SAMPLES + WIN_SAMPLES + 2 * CTX]
+                        e.audio[j, :seg.shape[0]] = seg; e.audio[j, seg.shape[0]:] = 0
+                        nf = min(FRAMES, r.TF - wi * FRAMES); nt = window_tokens(nf)
+                        e.rmax[j] = r.gmax; e.nframes[j] = nf; e.ntok[j] = nt; grp_e.append((r, wi, nt))
+                    for j in range(len(todo), B): e.nframes[j] = FRAMES; e.ntok[j] = 104
+                    e.g.replay(); o = e.out
+                    for j, (r, wi, nt) in enumerate(grp_e): r.ready[wi] = o[0][j, :nt].clone()
+                    ctc_buf = o[2][:len(todo)].clone() if USE_CTC else None
+                    ev = torch.cuda.Event(enable_timing=True); ev.record()
+                for r, wi, nt in grp_e:
+                    if r.t_enc0 is None: r.t_enc0 = tl
+                inflight.append((ev, grp_e, tl, ev0, ctc_buf))
         # ---- encode: up to 256 pending windows, oldest requests first ----
         todo = []
-        for r in reqs:
+        for r in ([] if ENC_PAR else reqs):
             while r.next_enc < r.W and len(todo) < 256: todo.append((r, r.next_enc)); r.next_enc += 1
             if len(todo) >= 256: break
         if todo:
@@ -108,6 +153,8 @@ def run(N):
             grp = sorted([r for r in reqs if r.phase == "audio" and r.nenc == r.W], key=lambda r: r.W)
             for c0 in range(0, len(grp), PB):
                 g = grp[c0:c0 + PB]; B = next(b for b in BUCKETS if b >= len(g))
+                for r in g:
+                    if getattr(r, "enc_ev", None) is not None: LM_S.wait_event(r.enc_ev)
                 xs = [torch.cat([PREFIX] + [r.ready.pop(k) for k in range(r.W)] + [SUFFIX]) for r in g]
                 ta = time.perf_counter()
                 out = lm.run(xs + [xs[0]] * (B - len(g)), [r.slot for r in g] + [SCRATCH] * (B - len(g)), [0] * B).tolist()
@@ -155,6 +202,7 @@ def run(N):
                 pr = o[j]; k = 0
                 while k < len(p) and p[k] == pr[k] and pr[k] not in EOS: k += 1
                 r.text.extend(p[:k]); r.cur = pr[k]; r.pos += 1 + k; r.dp += k
+        if ENC_PAR and not dec and not grp and inflight: time.sleep(0.0002)   # only the encoder has work: don't spin hard
         # ---- finish / admit ----
         tnow = time.perf_counter()
         for r in [r for r in reqs if r.phase == "decode" and (r.cur in EOS or len(r.text) >= MAX_NEW)]:
@@ -163,10 +211,12 @@ def run(N):
             reqs.remove(r); slots.append(r.slot)
             if nxt < len(files): reqs.append(Req(nxt, slots.pop(), tnow)); nxt += 1
     wall = time.perf_counter() - t_begin
+    if ENC_PAR: busy["enc"] = enc_gpu
     def q(k, p): v = sorted(x[k] for x in lat); return v[min(len(v) - 1, int(p * len(v)))]
     mean = lambda k: sum(x[k] for x in lat) / len(lat)
-    print(f"\n=== conc {N}: {len(lat)} files, wall {wall:.1f} s, RTFx {total_s/wall:,.0f}   "
-          f"GPU busy: encode {busy['enc']:.1f}s  prefill {busy['pre']:.1f}s  decode {busy['dec']:.1f}s  (other/CPU {wall-sum(busy.values()):.1f}s)")
+    print(f"\n=== conc {N} (encoder {'parallel lane' if ENC_PAR else 'sequential'}): {len(lat)} files, wall {wall:.1f} s, RTFx {total_s/wall:,.0f}   "
+          f"time in: encode {busy['enc']:.1f}s  prefill {busy['pre']:.1f}s  decode {busy['dec']:.1f}s"
+          + ("  (encode overlaps prefill/decode)" if ENC_PAR else f"  (other/CPU {wall-sum(busy.values()):.1f}s)"))
     print("  per-request ms        p50       p90       p99      mean")
     for k, name in (("wait", "admit->1st encode"), ("enc", "encode (all windows)"), ("pre", "last enc->prefill done"),
                     ("dec", "decode"), ("total", "TOTAL latency")):
