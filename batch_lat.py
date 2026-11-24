@@ -66,9 +66,10 @@ class Req:
         self.TF = a.shape[0] // 160; self.W = max(1, math.ceil(self.TF / FRAMES)); self.gmax = global_max(a)
         self.next_enc, self.ready, self.next_pre, self.frames = 0, {}, 0, {}
         self.pos, self.phase, self.text, self.cur, self.draft, self.dp = 0, "audio", [], None, None, 0
+        self.t_enc0 = self.t_enc1 = self.t_pre1 = None; self.passes = 0; self.nenc = 0
 
 def run(N):
-    nxt, reqs, lat, slots = 0, [], [], list(range(N))
+    nxt, reqs, lat, slots = 0, [], [], list(range(N)); busy = {"enc": 0.0, "pre": 0.0, "dec": 0.0}
     t_begin = time.perf_counter()
     while nxt < len(files) and slots: reqs.append(Req(nxt, slots.pop(), time.perf_counter())); nxt += 1
     while reqs:
@@ -85,9 +86,14 @@ def run(N):
                 nf = min(FRAMES, r.TF - wi * FRAMES); nts.append(window_tokens(nf))
                 e.rmax[j] = r.gmax; e.nframes[j] = nf; e.ntok[j] = nts[-1]
             for j in range(len(todo), B): e.nframes[j] = FRAMES; e.ntok[j] = 104
+            ta = time.perf_counter()
             emb, _, ctc = e.run(); ctcl = ctc[:len(todo)].tolist()
+            tb = time.perf_counter(); busy["enc"] += tb - ta
             for j, (r, wi) in enumerate(todo):
                 r.ready[wi] = emb[j, :nts[j]].clone(); r.frames[wi] = ctcl[j][:nts[j]]
+                if r.t_enc0 is None: r.t_enc0 = ta
+                r.nenc += 1
+                if r.nenc == r.W: r.t_enc1 = tb
         # ---- prefill: next window of every request (in order) ----
         grp = [r for r in reqs if r.phase == "audio" and r.next_pre in r.ready]
         for c0 in range(0, len(grp), 256):
@@ -95,12 +101,14 @@ def run(N):
             for r in g:
                 wi = r.next_pre
                 xs.append(torch.cat(([PREFIX] if wi == 0 else []) + [r.ready.pop(wi)] + ([SUFFIX] if wi == r.W - 1 else [])))
+            ta = time.perf_counter()
             out = lm.run(xs + [xs[0]] * (B - len(g)), [r.slot for r in g] + [SCRATCH] * (B - len(g)),
                          [r.pos for r in g] + [0] * (B - len(g))).tolist()
+            tb = time.perf_counter(); busy["pre"] += tb - ta
             for j, r in enumerate(g):
                 r.pos += xs[j].shape[0]; r.next_pre += 1
                 if r.next_pre == r.W:
-                    r.phase, r.cur = "decode", out[j]
+                    r.phase, r.cur, r.t_pre1 = "decode", out[j], tb
                     if USE_CTC: r.draft = ctc_draft([c for k in range(r.W) for c in r.frames[k]])
         # ---- decode: one round for every decoding request ----
         dec = [r for r in reqs if r.phase == "decode" and r.cur not in EOS and len(r.text) < MAX_NEW]
@@ -115,10 +123,12 @@ def run(N):
                 else: r.dp = best + 1; props.append(d[best + 1: best + SPEC_T])
             xs = [E[torch.tensor([r.cur] + p, device="cuda")] for r, p in zip(g, props)]
             fn = lm.verify if USE_CTC else lm.run
+            ta = time.perf_counter()
             o = fn(xs + [xs[0]] * (B - len(g)), [r.slot for r in g] + [SCRATCH] * (B - len(g)),
                    [r.pos for r in g] + [0] * (B - len(g))).tolist()
+            busy["dec"] += time.perf_counter() - ta
             for j, (r, p) in enumerate(zip(g, props)):
-                r.text.append(r.cur)
+                r.text.append(r.cur); r.passes += 1
                 if not USE_CTC: r.cur = o[j]; r.pos += 1; continue
                 pr = o[j]; k = 0
                 while k < len(p) and p[k] == pr[k] and pr[k] not in EOS: k += 1
@@ -126,11 +136,19 @@ def run(N):
         # ---- finish / admit ----
         tnow = time.perf_counter()
         for r in [r for r in reqs if r.phase == "decode" and (r.cur in EOS or len(r.text) >= MAX_NEW)]:
-            lat.append((tnow - r.t0, files[r.fi].shape[0] / 16000)); reqs.remove(r); slots.append(r.slot)
+            lat.append(dict(total=tnow - r.t0, wait=r.t_enc0 - r.t0, enc=r.t_enc1 - r.t_enc0, pre=r.t_pre1 - r.t_enc1,
+                            dec=tnow - r.t_pre1, passes=r.passes, ntok=len(r.text)))
+            reqs.remove(r); slots.append(r.slot)
             if nxt < len(files): reqs.append(Req(nxt, slots.pop(), tnow)); nxt += 1
     wall = time.perf_counter() - t_begin
-    L = sorted(x[0] for x in lat); q = lambda p: L[min(len(L) - 1, int(p * len(L)))]
-    print(f"conc {N:4d}: RTFx {total_s/wall:7,.0f} | request latency s  p50 {q(.5):6.2f}  p90 {q(.9):6.2f}  p99 {q(.99):6.2f}  "
-          f"max {L[-1]:6.2f}  mean {sum(L)/len(L):6.2f}   ({len(L)} files, wall {wall:.0f} s)", flush=True)
+    def q(k, p): v = sorted(x[k] for x in lat); return v[min(len(v) - 1, int(p * len(v)))]
+    mean = lambda k: sum(x[k] for x in lat) / len(lat)
+    print(f"\n=== conc {N}: {len(lat)} files, wall {wall:.1f} s, RTFx {total_s/wall:,.0f}   "
+          f"GPU busy: encode {busy['enc']:.1f}s  prefill {busy['pre']:.1f}s  decode {busy['dec']:.1f}s  (other/CPU {wall-sum(busy.values()):.1f}s)")
+    print("  per-request ms        p50       p90       p99      mean")
+    for k, name in (("wait", "admit->1st encode"), ("enc", "encode (all windows)"), ("pre", "last enc->prefill done"),
+                    ("dec", "decode"), ("total", "TOTAL latency")):
+        print(f"  {name:22s} {q(k,.5)*1e3:8.0f}  {q(k,.9)*1e3:8.0f}  {q(k,.99)*1e3:8.0f}  {mean(k)*1e3:8.0f}")
+    print(f"  decode passes: p50 {q('passes',.5)}  p99 {q('passes',.99)}   text tokens: p50 {q('ntok',.5)}  mean {mean('ntok'):.0f}", flush=True)
 
 for N in CONCS: run(N)
