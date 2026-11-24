@@ -9,8 +9,9 @@ QD, KD, FF = NQ * HD, NKV * HD, 3072
 
 
 class BatchLM:
-    def __init__(self, w, slots=256, maxlen=512, bmax=256, tmax=192):
+    def __init__(self, w, slots=256, maxlen=512, bmax=256, tmax=192, tbuckets=(1, 16, 104, 128)):
         dev = "cuda"
+        self.TB = tuple(tbuckets); tmax = max(tmax, max(self.TB))       # token-count buckets for run()
         self.S, self.M = slots, maxlen
         self.E, self.norm_w = w[P + "embed_tokens.weight"], w[P + "norm.weight"]
         self.L = []
@@ -79,9 +80,8 @@ class BatchLM:
         self.ntok[:B] = torch.tensor([xe.shape[0] for xe in x_list])
         return B
 
-    @staticmethod
-    def T_for(n):
-        return next(t for t in (1, 16, 104, 128) if t >= n)
+    def T_for(self, n):
+        return next(t for t in self.TB if t >= n)
 
     @torch.no_grad()
     def run(self, x_list, slots, starts, mode="graph"):

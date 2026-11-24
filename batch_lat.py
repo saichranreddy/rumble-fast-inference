@@ -16,6 +16,9 @@ CLIPDIR, CONCS = sys.argv[1], [int(c) for c in sys.argv[2:]]
 USE_CTC = os.environ.get("CTC", "1") == "1"
 SPEC_T = int(os.environ.get("SPEC_T", 32)); MAX_NEW = int(os.environ.get("MAX_NEW", 600))
 BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+ONE_PREFILL = os.environ.get("ONE_PREFILL", "1") == "1"   # whole file in one prefill call (vs one window per loop pass)
+PB = int(os.environ.get("PB", 32))                          # max files per whole-file prefill call
+TBUCKETS = (1, 16, 104, 128, 256, 512, 832, 1024)
 w = load_weights(); fb = mel_filters().cuda(); E = w[P + "embed_tokens.weight"]
 paths = sorted(glob.glob(CLIPDIR + "/audio/*.wav"))
 files = [torch.from_numpy(sf.read(f, dtype="float32")[0]).pin_memory() for f in paths]   # CPU; copied to GPU on admission
@@ -49,12 +52,18 @@ t0 = time.time(); encs, pool = {}, None
 for B in BUCKETS:
     encs[B] = StreamEncoder(w, fb, B, mode="graph", channels_last=True, conv1="triton", pool=pool, ctc=CTC_W); pool = encs[B].pool
 print(f"encoder graphs ready in {time.time()-t0:.0f}s", flush=True)
+t_needed_min = 12 + 9 + 1
 NMAX = max(CONCS); maxlen = 12 + math.ceil(max_s * 13) + 9 + MAX_NEW + SPEC_T + 16
-lm = BatchLM(w, slots=NMAX + 1, maxlen=maxlen); SCRATCH = NMAX
+lm = BatchLM(w, slots=NMAX + 1, maxlen=maxlen, tbuckets=TBUCKETS if ONE_PREFILL else (1, 16, 104, 128)); SCRATCH = NMAX
+PROMPT_MAX = 12 + math.ceil(max_s * 13) + 9
+assert not ONE_PREFILL or PROMPT_MAX <= max(TBUCKETS), f"file prompt {PROMPT_MAX} > {max(TBUCKETS)} tokens"
 z = lambda T: torch.zeros(T, 1024, device="cuda", dtype=torch.bfloat16)
 for B in BUCKETS:
     if B > max(NMAX, 1) and B > 1: break
     for T in (1, 16, 104, 128): lm.run([z(T)] * B, [SCRATCH] * B, [0] * B)
+    if ONE_PREFILL and B <= PB:
+        for T in [t for t in TBUCKETS if t > 128 and t >= 0]:
+            if t_needed_min <= T <= lm.T_for(PROMPT_MAX): lm.run([z(T)] * B, [SCRATCH] * B, [0] * B)
     lm.verify([z(SPEC_T)] * B, [SCRATCH] * B, [0] * B)
 torch.cuda.synchronize(); print(f"decoder graphs ready (KV maxlen {maxlen}, {NMAX} slots)", flush=True)
 
@@ -94,8 +103,21 @@ def run(N):
                 if r.t_enc0 is None: r.t_enc0 = ta
                 r.nenc += 1
                 if r.nenc == r.W: r.t_enc1 = tb
+        # ---- prefill, whole file in one call: [prefix + all windows + suffix] ----
+        if ONE_PREFILL:
+            grp = sorted([r for r in reqs if r.phase == "audio" and r.nenc == r.W], key=lambda r: r.W)
+            for c0 in range(0, len(grp), PB):
+                g = grp[c0:c0 + PB]; B = next(b for b in BUCKETS if b >= len(g))
+                xs = [torch.cat([PREFIX] + [r.ready.pop(k) for k in range(r.W)] + [SUFFIX]) for r in g]
+                ta = time.perf_counter()
+                out = lm.run(xs + [xs[0]] * (B - len(g)), [r.slot for r in g] + [SCRATCH] * (B - len(g)), [0] * B).tolist()
+                tb = time.perf_counter(); busy["pre"] += tb - ta
+                for j, r in enumerate(g):
+                    r.pos = xs[j].shape[0]; r.next_pre = r.W
+                    r.phase, r.cur, r.t_pre1 = "decode", out[j], tb
+                    if USE_CTC: r.draft = ctc_draft([c for k in range(r.W) for c in r.frames[k]])
         # ---- prefill: next window of every request (in order) ----
-        grp = [r for r in reqs if r.phase == "audio" and r.next_pre in r.ready]
+        grp = [] if ONE_PREFILL else [r for r in reqs if r.phase == "audio" and r.next_pre in r.ready]
         for c0 in range(0, len(grp), 256):
             g = grp[c0:c0 + 256]; B = next(b for b in BUCKETS if b >= len(g)); xs = []
             for r in g:
