@@ -2,7 +2,7 @@
 T=104/128 -> batched prefill of a window;  T=1 -> batched decode.
 Paged KV: one pool of PAGE-position pages shared by all streams; a stream takes pages as it grows and gives them
 back when it starts a new utterance (a call at start position 0). maxlen is only a logical limit per stream.
-Flash-decoding: for T <= 16 and small B, attention splits each stream's KV range over several programs."""
+Flash-decoding (FLASHDEC=1, off by default): for T <= 16 and small B, attention splits each stream's KV range."""
 import os, time, torch
 import torch.nn.functional as F
 from decoder import H, NQ, NKV, HD, LAYERS, EPS, THETA, P
@@ -11,7 +11,7 @@ from kernels_batch import (rows_add_rmsnorm_kernel, rows_qk_rope_cache_kernel, s
 
 QD, KD, FF = NQ * HD, NKV * HD, 3072
 PAGE = 32                                            # positions per KV page (= attention BLOCK_N)
-FLASHDEC = os.environ.get("FLASHDEC", "1") == "1"    # 0 = no split-K (for A/B)
+FLASHDEC = os.environ.get("FLASHDEC", "0") == "1"    # 1 = split-K attention (off by default: ~no gain on short clips)
 def n_splits(B):
     """KV splits so that B x 8 KV heads x splits fills the 142 SMs ~twice; 1 = plain kernel"""
     if not FLASHDEC or B > 32: return 1

@@ -149,7 +149,7 @@ while len(idle) < CONC:
         elif s.phase == "audio" and s.queue:
             x, final = s.queue.pop(0)
             if final and USE_CTC:
-                s.draft = ctc_draft(s.frames)[:max(0, min(MAX_DRAFT, lm.M - s.pos - x.shape[0] - SUFFIX.shape[0] - 8,
+                s.dfull = ctc_draft(s.frames); s.draft = s.dfull[:max(0, min(MAX_DRAFT, lm.M - s.pos - x.shape[0] - SUFFIX.shape[0] - 8,
                                                           192 - x.shape[0] - SUFFIX.shape[0]))]
                 s.nbase = x.shape[0] + SUFFIX.shape[0]
                 xs = [x, SUFFIX] + ([E[torch.tensor(s.draft, device="cuda")]] if s.draft else [])
@@ -176,6 +176,7 @@ while len(idle) < CONC:
                     k = 0
                     while k < len(s.draft) and preds[k] == s.draft[k] and preds[k] not in EOS: k += 1
                     s.text, s.cur, s.acc, s.dp = list(s.draft[:k]), preds[k], k, k
+                    s.draft = s.dfull                         # later rounds draw from the full draft, not the first-pass slice
                     s.pos += s.nbase + k; s.phase = "decode"; continue
                 s.pos += x.shape[0]
                 if kind == "prefix": s.phase = "audio"
