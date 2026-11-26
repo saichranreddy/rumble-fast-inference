@@ -8,6 +8,9 @@ The engine serves **up to 1,000 concurrent real-time streams on one L40S**. With
 
 **CTC-draft speculative decoding (`CTC=1`), all 6,158 Pipecat clips (16.46 h), steady state (all streams busy):**
 
+Clip durations: min 0.6 s, p10 3.4, p50 10.9, mean 9.6, p90 14.9, max 16.0 s.
+
+
 | Streams | TTFS p50 | p90 | p95 | p99 | KV memory used (peak) |
 |---|---|---|---|---|---|
 | 256 | **23 ms** | 47 | 54 | **70** | 3.4 GB |
