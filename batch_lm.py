@@ -1,15 +1,25 @@
 """Batched decoder: B streams x T new tokens per call, per-stream KV slots, Triton kernels + cuBLAS, CUDA graph per (B,T).
-T=104/128 -> batched prefill of a window;  T=1 -> batched decode."""
-import time, torch
+T=104/128 -> batched prefill of a window;  T=1 -> batched decode.
+Paged KV: one pool of PAGE-position pages shared by all streams; a stream takes pages as it grows and gives them
+back when it starts a new utterance (a call at start position 0). maxlen is only a logical limit per stream.
+Flash-decoding: for T <= 16 and small B, attention splits each stream's KV range over several programs."""
+import os, time, torch
 import torch.nn.functional as F
 from decoder import H, NQ, NKV, HD, LAYERS, EPS, THETA, P
-from kernels_batch import rows_add_rmsnorm_kernel, rows_qk_rope_cache_kernel, slot_attn_kernel, rows_silu_mul_kernel
+from kernels_batch import (rows_add_rmsnorm_kernel, rows_qk_rope_cache_kernel, slot_attn_kernel, rows_silu_mul_kernel,
+                           split_attn_kernel, split_merge_kernel)
 
 QD, KD, FF = NQ * HD, NKV * HD, 3072
+PAGE = 32                                            # positions per KV page (= attention BLOCK_N)
+FLASHDEC = os.environ.get("FLASHDEC", "1") == "1"    # 0 = no split-K (for A/B)
+def n_splits(B):
+    """KV splits so that B x 8 KV heads x splits fills the 142 SMs ~twice; 1 = plain kernel"""
+    if not FLASHDEC or B > 32: return 1
+    return {1: 16, 2: 16, 4: 8, 8: 4, 16: 2, 32: 2}.get(B, 1)
 
 
 class BatchLM:
-    def __init__(self, w, slots=256, maxlen=512, bmax=256, tmax=192):
+    def __init__(self, w, slots=256, maxlen=512, bmax=256, tmax=192, pages=None):
         dev = "cuda"
         self.S, self.M = slots, maxlen
         self.E, self.norm_w = w[P + "embed_tokens.weight"], w[P + "norm.weight"]
@@ -22,8 +32,20 @@ class BatchLM:
                 qkv=torch.cat([w[q + f"self_attn.{n}_proj.weight"] for n in "qkv"]).contiguous(),
                 gu=torch.cat([w[q + "mlp.gate_proj.weight"], w[q + "mlp.up_proj.weight"]]).contiguous(),
                 down=w[q + "mlp.down_proj.weight"]))
-        self.k = torch.zeros(LAYERS, slots, maxlen, NKV, HD, device=dev, dtype=torch.bfloat16)   # [layer,slot,pos,head,128]
+        # paged KV pool [layer, page, pos-in-page, head, 128] + page table [slot, logical page]
+        self.MAXP = (maxlen + tmax + PAGE - 1) // PAGE
+        self.NP = pages if pages is not None else slots * ((maxlen + PAGE - 1) // PAGE)
+        self.k = torch.zeros(LAYERS, self.NP, PAGE, NKV, HD, device=dev, dtype=torch.bfloat16)
         self.v = torch.zeros_like(self.k)
+        self.ptab_cpu = torch.zeros(slots, self.MAXP, dtype=torch.int32)
+        self.ptab = torch.zeros(slots, self.MAXP, dtype=torch.int32, device=dev)
+        self.free = list(range(self.NP - 1, -1, -1)); self.owned = [[] for _ in range(slots)]
+        self.peak_pages, self._dirty = 0, False
+        # flash-decoding partials (max B*splits = 64 programs per KV head, 32 rows each)
+        self.pm = torch.empty(64 * NKV * 32, device=dev, dtype=torch.float32)
+        self.pl = torch.empty_like(self.pm)
+        self.pacc = torch.empty(64 * NKV * 32, HD, device=dev, dtype=torch.float32)
+        self._dslot_cpu, self._dpos_cpu = [], []
         inv = 1.0 / (THETA ** (torch.arange(0, HD, 2, device=dev).float() / HD))
         f = torch.arange(maxlen + tmax, device=dev).float()[:, None] * inv[None]
         self.cos, self.sin = torch.cat([f, f], -1).cos().contiguous(), torch.cat([f, f], -1).sin().contiguous()
@@ -49,14 +71,25 @@ class BatchLM:
         act = torch.empty(R, FF, device="cuda", dtype=torch.bfloat16)
         slot, start, ntok = self.slot[:B], self.start[:B], self.ntok[:B]
         BM = 64 if T > 16 else 16
+        SP = n_splits(B) if T <= 16 else 1
         rows_add_rmsnorm_kernel[(R,)](x, x, self.L[0]["ln1"], h, EPS, N=H, HAS_RES=False)
         for i, d in enumerate(self.L):
             qkv = F.linear(h, d["qkv"])
             rows_qk_rope_cache_kernel[(R,)](qkv, d["qn"], d["kn"], self.cos, self.sin, start, slot, ntok,
-                                               self.k[i], self.v[i], q, EPS, T, M=self.M, NQ=NQ, NKV=NKV, HD=HD, num_warps=4)
-            slot_attn_kernel[(B, NKV, triton_cdiv(T, BM))](q, self.k[i], self.v[i], start, slot, o, HD ** -0.5, T,
-                                                              M=self.M, NQ=NQ, NKV=NKV, HD=HD, GROUP=NQ // NKV,
-                                                              BLOCK_M=BM, BLOCK_N=32, num_warps=8, num_stages=2)
+                                               self.k[i], self.v[i], q, EPS, T, self.ptab,
+                                               MAXP=self.MAXP, PAGE=PAGE, NQ=NQ, NKV=NKV, HD=HD, num_warps=4)
+            if SP > 1:                                                   # flash-decoding: split KV, then merge
+                split_attn_kernel[(B, NKV, SP)](q, self.k[i], self.v[i], start, slot, self.pm, self.pl, self.pacc,
+                                                HD ** -0.5, T, self.ptab, MAXP=self.MAXP, PAGE=PAGE, NQ=NQ, NKV=NKV,
+                                                HD=HD, GROUP=NQ // NKV, BLOCK_M=16, BLOCK_N=PAGE, SPLITS=SP,
+                                                num_warps=4, num_stages=2)
+                split_merge_kernel[(B, NKV)](self.pm, self.pl, self.pacc, o, T, NQ=NQ, NKV=NKV, HD=HD,
+                                             GROUP=NQ // NKV, BLOCK_M=16, SPLITS=SP, num_warps=4)
+            else:
+                slot_attn_kernel[(B, NKV, triton_cdiv(T, BM))](q, self.k[i], self.v[i], start, slot, o, HD ** -0.5, T,
+                                                                  self.ptab, MAXP=self.MAXP, PAGE=PAGE, NQ=NQ, NKV=NKV,
+                                                                  HD=HD, GROUP=NQ // NKV, BLOCK_M=BM, BLOCK_N=PAGE,
+                                                                  num_warps=8, num_stages=2)
             a = F.linear(o.view(R, QD), d["o"])
             rows_add_rmsnorm_kernel[(R,)](x, a, d["ln2"], h, EPS, N=H, HAS_RES=True)
             gu = F.linear(h, d["gu"])
@@ -77,7 +110,28 @@ class BatchLM:
             xb[b, xe.shape[0]:] = 0
         self.slot[:B] = torch.tensor(slots); self.start[:B] = torch.tensor(starts)
         self.ntok[:B] = torch.tensor([xe.shape[0] for xe in x_list])
+        for sl, st in zip(slots, starts): self.ensure(sl, st + T, new=(st == 0))
+        self.sync_ptab()
         return B
+
+    # ---------------- paged KV allocator (CPU side) ----------------
+    def ensure(self, slot, upto, new=False):
+        """make sure positions [0, upto) of slot have pages; new=True first returns the slot's old pages"""
+        own = self.owned[slot]
+        if new and own:
+            self.free.extend(own); own.clear()
+        need = (upto + PAGE - 1) // PAGE
+        while len(own) < need:
+            if not self.free: raise RuntimeError(f"KV pool out of pages ({self.NP} pages of {PAGE})")
+            pg = self.free.pop(); self.ptab_cpu[slot, len(own)] = pg; own.append(pg); self._dirty = True
+        self.peak_pages = max(self.peak_pages, self.NP - len(self.free))
+
+    def sync_ptab(self):
+        if self._dirty:
+            self.ptab.copy_(self.ptab_cpu); self._dirty = False      # ordered copy (CPU may edit ptab_cpu right after)
+
+    def pages_used(self):
+        return self.NP - len(self.free)
 
     @staticmethod
     def T_for(n):
@@ -146,9 +200,16 @@ class BatchLM:
         self.dtok[:B].copy_(torch.tensor(toks + [0] * pad))
         self.dslot[:B].copy_(torch.tensor(slots + [scratch] * pad))
         self.dpos[:B].copy_(torch.tensor(pos + [0] * pad))
+        self._dslot_cpu, self._dpos_cpu = slots + [scratch] * pad, pos + [0] * pad
 
     def decode_step(self, B):
         if B not in self.dgraphs: self.capture_decode(B)
+        if self._dpos_cpu:                                  # pages for the position this step writes
+            for j in range(B):
+                p = self._dpos_cpu[j]
+                if p % PAGE == 0 or p >= len(self.owned[self._dslot_cpu[j]]) * PAGE: self.ensure(self._dslot_cpu[j], p + 1)
+                self._dpos_cpu[j] = p + 1
+            self.sync_ptab()
         self.dgraphs[B].replay()
         return self.dtok
 

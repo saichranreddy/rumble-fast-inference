@@ -14,6 +14,7 @@ CONC, CLIPDIR = int(sys.argv[1]), sys.argv[2]
 DECODE_STEPS_PER_ITER = 4
 USE_CTC = os.environ.get("CTC", "0") == "1"        # CTC-draft speculative decoding
 MAX_DRAFT, VERIFY_BMAX = 64, 32
+MAX_TEXT = int(os.environ.get("MAX_TEXT", 200))      # max text tokens per utterance (raise for long files)
 BUCKETS = [b for b in (1, 2, 4, 8, 16, 32, 64, 128, 256) if b <= max(CONC, 1) * 2][:9]
 random.seed(0)
 w = load_weights(); fb = mel_filters().cuda(); E = w[P + "embed_tokens.weight"]
@@ -58,7 +59,8 @@ t0 = time.time(); encs, pool = {}, None
 for B in BUCKETS:
     encs[B] = StreamEncoder(w, fb, B, mode="graph", channels_last=True, conv1="triton", pool=pool, ctc=CTC_W); pool = encs[B].pool
 print(f"encoder graphs {BUCKETS} ready in {time.time()-t0:.0f}s", flush=True)
-lm = BatchLM(w, slots=CONC + 1, maxlen=int(os.environ.get("MAXLEN", 512))); SCRATCH = CONC
+_kvp = os.environ.get("KV_PAGES")                      # paged KV pool size (default: same memory as fixed slots)
+lm = BatchLM(w, slots=CONC + 1, maxlen=int(os.environ.get("MAXLEN", 512)), pages=int(_kvp) if _kvp else None); SCRATCH = CONC
 t0 = time.time()
 for B in BUCKETS:
     for T in (1, 16, 104, 128):
@@ -184,7 +186,7 @@ while len(idle) < CONC:
         live = []
         for s in streams:
             if s.phase != "decode" or s in done: continue
-            if s.cur in EOS or len(s.text) >= 200: done.append(s)
+            if s.cur in EOS or len(s.text) >= MAX_TEXT: done.append(s)
             else: live.append(s)
         if not live: break
         t1 = now()
@@ -202,7 +204,7 @@ while len(idle) < CONC:
         live = []
         for s in streams:
             if s.phase != "decode" or s in done: continue
-            if s.cur in EOS or len(s.text) >= 200: done.append(s)
+            if s.cur in EOS or len(s.text) >= MAX_TEXT: done.append(s)
             else: live.append(s)
         if not live: break
         if [id(s) for s in live] != dec_ids:                    # membership changed -> rewrite GPU rows once
@@ -238,6 +240,7 @@ def report(name, rs):
 print(f"\n=== {len(results)} clips ({sum(r['dur'] for r in results)/3600:.2f} h audio) transcribed in {wall:.0f} s wall, {CONC} concurrent real-time streams ===")
 report("ALL clips", results)
 report(f"steady state (all {CONC} streams busy)", [r for r in results if r["active"] == CONC and r["t"] > 15])
+print(f"KV pool: {lm.NP} pages x 32 pos ({lm.NP*32*57344/2**30:.1f} GB), peak used {lm.peak_pages} pages ({lm.peak_pages*32*57344/2**30:.1f} GB)")
 print(f"GPU loop time share: encoder {busy['enc']/wall*100:.1f}%  prefill {busy['pre']/wall*100:.1f}%  decode {busy['dec']/wall*100:.1f}%   loop iterations {it}")
 if dec_batch_sizes:
     d = sorted(dec_batch_sizes); print(f"decode batch size: mean {sum(d)/len(d):.1f}  p50 {d[len(d)//2]}  max {d[-1]}")
